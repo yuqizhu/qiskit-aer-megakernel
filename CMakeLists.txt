@@ -283,11 +283,16 @@ if(AER_THRUST_SUPPORTED)
 				set(AER_CUDA_ARCH "Auto")
 			endif()
 		endif()
-		cuda_select_nvcc_arch_flags(AER_CUDA_ARCH_FLAGS ${AER_CUDA_ARCH})
+		if(AER_CUDA_ARCH STREQUAL "12.1")
+			set(AER_CUDA_ARCH_FLAGS
+				-gencode arch=compute_121,code=sm_121)
+		else()
+			cuda_select_nvcc_arch_flags(AER_CUDA_ARCH_FLAGS ${AER_CUDA_ARCH})
+		endif()
 
 		string(REPLACE ";" " "  AER_CUDA_ARCH_FLAGS_EXPAND "${AER_CUDA_ARCH_FLAGS}")
 
-		string(REGEX MATCHALL "sm_[0-9][0-9]" CUDA_SM "${AER_CUDA_ARCH_FLAGS}")
+		string(REGEX MATCHALL "sm_[0-9]+" CUDA_SM "${AER_CUDA_ARCH_FLAGS}")
 		string(REPLACE "sm_" ""  AER_CUDA_ARCHITECTURES "${CUDA_SM}")
 		set(CMAKE_CUDA_ARCHITECTURES "${AER_CUDA_ARCHITECTURES}")
 		message(STATUS "CMAKE_CUDA_ARCHITECTURES = ${CMAKE_CUDA_ARCHITECTURES}")
