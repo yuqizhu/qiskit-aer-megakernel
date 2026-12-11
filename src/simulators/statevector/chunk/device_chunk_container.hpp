@@ -15,10 +15,16 @@
 #ifndef _qv_device_chunk_container_hpp_
 #define _qv_device_chunk_container_hpp_
 
+#include <cstring>
+
 #include "simulators/statevector/chunk/chunk_container.hpp"
 #include "simulators/statevector/chunk/thrust_kernels.hpp"
 
 #include "misc/gpu_static_properties.hpp"
+
+#ifdef AER_THRUST_CUDA
+#include <cooperative_groups.h>
+#endif
 
 #ifdef AER_THRUST_CUDA
 namespace thrust_gpu = thrust::cuda;
@@ -75,6 +81,20 @@ protected:
   reg_t num_blocked_gates_;
   reg_t num_blocked_matrix_;
   reg_t num_blocked_qubits_;
+  std::vector<std::vector<BlockedGateParams>> blocked_params_host_;
+  std::vector<std::vector<std::complex<double>>> blocked_matrix_host_;
+
+
+  bool mega_active_ = false;
+  bool mega_dataflow_ = false;     
+  unsigned *mega_flags_ = nullptr; 
+  size_t mega_flags_cap_ = 0;      
+  int mega_coop_supported_ = -1;  
+  std::vector<MegaRegion> mega_regions_;
+  std::vector<BlockedGateParams> mega_gates_;
+  std::vector<std::complex<double>> mega_coeffs_;
+  void *mega_dev_buf_ = nullptr; 
+  size_t mega_dev_cap_ = 0;
 
 #ifdef AER_THRUST_GPU
   std::vector<cudaStream_t> stream_; // asynchronous execution
@@ -306,9 +326,20 @@ public:
   // do all gates stored in queue
   void apply_blocked_gates(uint_t iChunk);
 
+  void begin_megakernel(uint_t iChunk, bool dataflow);
+  void end_megakernel(uint_t iChunk);
+
   // queue gate for blocked execution
   void queue_blocked_gate(uint_t iChunk, char gate, uint_t qubit, uint_t mask,
                           const std::complex<double> *pMat = NULL);
+
+protected:
+  void launch_blocked_gates(uint_t iChunk, uint_t nq, const uint_t *qubits,
+                            const BlockedGateParams *gates, uint_t ngates,
+                            const std::complex<double> *coeffs, uint_t ncoeffs);
+  void close_mega_region(uint_t iBlock);
+  void run_mega_regions(uint_t iChunk, size_t first);
+  void launch_megakernel(uint_t iChunk);
 };
 
 template <typename data_t>
@@ -443,6 +474,8 @@ uint_t DeviceChunkContainer<data_t>::Allocate(int idev, int chunk_bits,
   num_blocked_gates_.resize(size);
   num_blocked_matrix_.resize(size);
   num_blocked_qubits_.resize(size);
+  blocked_params_host_.resize(size);
+  blocked_matrix_host_.resize(size);
   for (i = 0; i < size; i++) {
     num_blocked_gates_[i] = 0;
     num_blocked_matrix_[i] = 0;
@@ -493,9 +526,27 @@ void DeviceChunkContainer<data_t>::Deallocate(void) {
   num_blocked_gates_.clear();
   num_blocked_matrix_.clear();
   num_blocked_qubits_.clear();
+  blocked_params_host_.clear();
+  blocked_matrix_host_.clear();
   blocked_qubits_holder_.clear();
+  mega_active_ = false;
+  mega_regions_.clear();
+  mega_gates_.clear();
+  mega_coeffs_.clear();
 
 #ifdef AER_THRUST_GPU
+  if (mega_dev_buf_) {
+    set_device();
+    cudaFree(mega_dev_buf_);
+    mega_dev_buf_ = nullptr;
+    mega_dev_cap_ = 0;
+  }
+  if (mega_flags_) {
+    set_device();
+    cudaFree(mega_flags_);
+    mega_flags_ = nullptr;
+    mega_flags_cap_ = 0;
+  }
   for (int i = 0; i < stream_.size(); i++)
     cudaStreamDestroy(stream_[i]);
   stream_.clear();
@@ -1012,7 +1063,7 @@ void DeviceChunkContainer<data_t>::queue_blocked_gate(
     iBlock = iChunk;
   }
 
-  if (num_blocked_gates_[iBlock] >= max_blocked_gates_) {
+  if (num_blocked_gates_[iBlock] >= max_blocked_gates_ && !mega_active_) {
     apply_blocked_gates(iChunk);
   }
 
@@ -1021,6 +1072,13 @@ void DeviceChunkContainer<data_t>::queue_blocked_gate(
 
   params.mask_ = mask;
   params.gate_ = gate;
+  if (gate == 'u' && pMat != NULL) {
+    bool real_matrix = true;
+    for (int i = 0; i < 4; i++)
+      real_matrix &= (pMat[i].imag() == 0.0);
+    if (real_matrix)
+      params.gate_ = 'r';
+  }
   params.qubit_ = 0;
   for (uint_t i = 0; i < num_blocked_qubits_[iBlock]; i++) {
     if (blocked_qubits_holder_[iBlock * QV_MAX_REGISTERS + i] == qubit) {
@@ -1028,46 +1086,28 @@ void DeviceChunkContainer<data_t>::queue_blocked_gate(
       break;
     }
   }
-  set_device();
-  cudaMemcpyAsync((BlockedGateParams *)(param_pointer(iChunk) +
-                                        num_blocked_qubits_[iBlock]) +
-                      num_blocked_gates_[iBlock],
-                  &params, sizeof(BlockedGateParams), cudaMemcpyHostToDevice,
-                  stream(iChunk));
+  blocked_params_host_[iBlock].push_back(params);
 
   if (pMat != NULL) {
+    auto &staged = blocked_matrix_host_[iBlock];
     if (gate == 'd') { // diagonal matrix
-      mat[0] = pMat[0];
-      mat[1] = pMat[1];
-      cudaMemcpyAsync(matrix_pointer(iChunk) + num_blocked_matrix_[iBlock],
-                      (thrust::complex<double> *)&mat[0],
-                      2 * sizeof(thrust::complex<double>),
-                      cudaMemcpyHostToDevice, stream(iChunk));
+      staged.push_back(pMat[0]);
+      staged.push_back(pMat[1]);
       num_blocked_matrix_[iBlock] += 2;
     } else if (gate == 'p') { // phase
-      mat[0] = pMat[0];
-      cudaMemcpyAsync(matrix_pointer(iChunk) + num_blocked_matrix_[iBlock],
-                      (thrust::complex<double> *)&mat[0],
-                      1 * sizeof(thrust::complex<double>),
-                      cudaMemcpyHostToDevice, stream(iChunk));
+      staged.push_back(pMat[0]);
       num_blocked_matrix_[iBlock] += 1;
-    } else { // otherwise, 2x2 matrix
-      mat[0] = pMat[0];
-      mat[1] = pMat[2];
-      mat[2] = pMat[3];
-      mat[3] = pMat[1];
-      cudaMemcpyAsync(matrix_pointer(iChunk) + num_blocked_matrix_[iBlock],
-                      (thrust::complex<double> *)&mat[0],
-                      4 * sizeof(thrust::complex<double>),
-                      cudaMemcpyHostToDevice, stream(iChunk));
+    } else {
+      staged.push_back(pMat[0]);
+      staged.push_back(pMat[2]);
+      staged.push_back(pMat[3]);
+      staged.push_back(pMat[1]);
       num_blocked_matrix_[iBlock] += 4;
     }
   }
   num_blocked_gates_[iBlock]++;
 
 #else
-  // for statevector_cpu, apply now
-
   switch (gate) {
   case 'x':
     mat[1] = 1.0;
@@ -1079,7 +1119,7 @@ void DeviceChunkContainer<data_t>::queue_blocked_gate(
     break;
   case 'p':
     if (pMat) {
-      mat[0] = pMat[0];
+      mat[0] = 1.0;
       mat[3] = pMat[0];
     }
     break;
@@ -1109,201 +1149,286 @@ void DeviceChunkContainer<data_t>::queue_blocked_gate(
 
 #ifdef AER_THRUST_GPU
 
+__host__ __device__ inline int blocked_gate_num_coeffs(char gate) {
+  switch (gate) {
+  case 'x':
+  case 'y':
+    return 0;
+  case 'p':
+    return 1;
+  case 'd':
+    return 2;
+  default:
+    return 4;
+  }
+}
+
+__host__ __device__ inline bool blocked_gate_needs_partner(char gate) {
+  return gate != 'p' && gate != 'd';
+}
+
+template <typename data_t>
+__device__ __forceinline__ thrust::complex<data_t>
+blocked_coeff(const thrust::complex<double> &c) {
+  return thrust::complex<data_t>(static_cast<data_t>(c.real()),
+                                 static_cast<data_t>(c.imag()));
+}
+
+template <typename data_t>
+__device__ __forceinline__ thrust::complex<data_t>
+blocked_gate_apply(const thrust::complex<data_t> &q,
+                   const thrust::complex<data_t> &qp, char gate, bool bit1,
+                   const thrust::complex<double> *m) {
+  switch (gate) {
+  case 'x':
+    return qp;
+  case 'y': 
+    return bit1 ? thrust::complex<data_t>(-qp.imag(), qp.real())
+                : thrust::complex<data_t>(qp.imag(), -qp.real());
+  case 'p': 
+    return bit1 ? q * blocked_coeff<data_t>(m[0]) : q;
+  case 'd':
+    return q * blocked_coeff<data_t>(m[bit1 ? 1 : 0]);
+  case 'r': { 
+    const data_t a = static_cast<data_t>(m[bit1 ? 2 : 0].real());
+    const data_t b = static_cast<data_t>(m[bit1 ? 3 : 1].real());
+    return thrust::complex<data_t>(a * q.real() + b * qp.real(),
+                                   a * q.imag() + b * qp.imag());
+  }
+  default:
+    return blocked_coeff<data_t>(m[bit1 ? 2 : 0]) * q +
+           blocked_coeff<data_t>(m[bit1 ? 3 : 1]) * qp;
+  }
+}
+
+template <typename qubit_t>
+__device__ __forceinline__ uint_t blocked_gate_index(uint_t i, uint_t lane,
+                                                     int num_qubits,
+                                                     const qubit_t *qubits) {
+  uint_t idx = 0;
+  uint_t ii = i >> num_qubits;
+  for (int j = 0; j < num_qubits; j++) {
+    const uint_t offset = (1ull << qubits[j]);
+    const uint_t t = ii & (offset - 1);
+    idx += t;
+    ii = (ii - t) << 1;
+
+    if (((lane >> j) & 1) != 0) {
+      idx += offset;
+    }
+  }
+  return idx + ii;
+}
+
+
+template <typename data_t>
+__device__ __forceinline__ thrust::complex<data_t>
+blocked_gates_exchange(thrust::complex<data_t> q, uint_t idx, uint_t tid,
+                       int num_gates, const BlockedGateParams *params,
+                       const thrust::complex<double> *matrix,
+                       thrust::complex<data_t> *buf) {
+  for (int j = 0; j < num_gates; j++) {
+    const BlockedGateParams p = params[j];
+    const bool active = (idx & p.mask_) == p.mask_; // control bits
+    const bool bit1 = ((tid >> p.qubit_) & 1) != 0;
+
+    if (!blocked_gate_needs_partner(p.gate_)) {
+      if (active)
+        q = blocked_gate_apply<data_t>(q, q, p.gate_, bit1, matrix);
+    } else if (p.qubit_ < 5) {
+      if (__any_sync(0xffffffff, active)) {
+        const data_t qr = __shfl_xor_sync(0xffffffff, q.real(), 1u << p.qubit_);
+        const data_t qi = __shfl_xor_sync(0xffffffff, q.imag(), 1u << p.qubit_);
+        if (active)
+          q = blocked_gate_apply<data_t>(q, thrust::complex<data_t>(qr, qi),
+                                         p.gate_, bit1, matrix);
+      }
+    } else if (__syncthreads_or(active)) {
+      buf[tid] = q;
+      __syncthreads();
+      const thrust::complex<data_t> qp = buf[tid ^ (1u << p.qubit_)];
+      if (active)
+        q = blocked_gate_apply<data_t>(q, qp, p.gate_, bit1, matrix);
+    }
+    matrix += blocked_gate_num_coeffs(p.gate_);
+  }
+  return q;
+}
+
 template <typename data_t>
 __global__ void
 dev_apply_register_blocked_gates(thrust::complex<data_t> *data, int num_gates,
-                                 int num_qubits, int num_matrix, uint_t *qubits,
-                                 BlockedGateParams *params,
-                                 thrust::complex<double> *matrix) {
-  uint_t i, idx, ii, t, offset;
-  uint_t j, laneID, iPair;
-  thrust::complex<data_t> q, qp, qt;
-  thrust::complex<double> m0, m1;
-  data_t qr, qi;
-  int nElem;
-  thrust::complex<double> *matrix_load;
+                                 int num_qubits, const uint_t *qubits,
+                                 const BlockedGateParams *params,
+                                 const thrust::complex<double> *matrix) {
+  const uint_t i = blockIdx.x * (uint_t)blockDim.x + threadIdx.x;
+  const uint_t lane = threadIdx.x & (_WS - 1);
+  const uint_t idx = blocked_gate_index(i, lane, num_qubits, qubits);
 
-  i = blockIdx.x * blockDim.x + threadIdx.x;
-  laneID = i & (_WS - 1);
+  thrust::complex<data_t> q = data[idx];
 
-  // index for this thread
-  idx = 0;
-  ii = i >> num_qubits;
-  for (j = 0; j < num_qubits; j++) {
-    offset = (1ull << qubits[j]);
-    t = ii & (offset - 1);
-    idx += t;
-    ii = (ii - t) << 1;
+  for (int j = 0; j < num_gates; j++) {
+    const BlockedGateParams p = params[j];
+    const bool active = (idx & p.mask_) == p.mask_; // control bits
+    const bool bit1 = ((lane >> p.qubit_) & 1) != 0;
 
-    if (((laneID >> j) & 1) != 0) {
-      idx += offset;
+    if (blocked_gate_needs_partner(p.gate_)) {
+      if (__any_sync(0xffffffff, active)) {
+        const data_t qr = __shfl_xor_sync(0xffffffff, q.real(), 1u << p.qubit_);
+        const data_t qi = __shfl_xor_sync(0xffffffff, q.imag(), 1u << p.qubit_);
+        if (active)
+          q = blocked_gate_apply<data_t>(q, thrust::complex<data_t>(qr, qi),
+                                         p.gate_, bit1, matrix);
+      }
+    } else if (active) {
+      q = blocked_gate_apply<data_t>(q, q, p.gate_, bit1, matrix);
     }
-  }
-  idx += ii;
-
-  q = data[idx];
-
-  // prefetch
-  if (threadIdx.x < num_matrix)
-    m0 = matrix[threadIdx.x];
-
-  for (j = 0; j < num_gates; j++) {
-    iPair = laneID ^ (1ull << params[j].qubit_);
-
-    matrix_load = matrix;
-    nElem = 0;
-
-    switch (params[j].gate_) {
-    case 'x':
-      m0 = 0.0;
-      m1 = 1.0;
-      break;
-    case 'y':
-      m0 = 0.0;
-      if (iPair > laneID)
-        m1 = thrust::complex<double>(0.0, -1.0);
-      else
-        m1 = thrust::complex<double>(0.0, 1.0);
-      break;
-    case 'p':
-      nElem = 1;
-      matrix += 1;
-      m1 = 0.0;
-      break;
-    case 'd':
-      nElem = 2;
-      matrix += 2;
-      m1 = 0.0;
-      break;
-    default:
-      nElem = 4;
-      matrix += 4;
-      break;
-    }
-
-    if (iPair < laneID) {
-      matrix_load += (nElem >> 1);
-    }
-    if (nElem > 0)
-      m0 = *(matrix_load);
-    if (nElem > 2)
-      m1 = *(matrix_load + 1);
-
-    // warp shuffle to get pair amplitude
-    qr = __shfl_sync(0xffffffff, q.real(), iPair, 32);
-    qi = __shfl_sync(0xffffffff, q.imag(), iPair, 32);
-    qp = thrust::complex<data_t>(qr, qi);
-    qt = m0 * q + m1 * qp;
-
-    if ((idx & params[j].mask_) == params[j].mask_) { // handling control bits
-      q = qt;
-    }
+    matrix += blocked_gate_num_coeffs(p.gate_);
   }
 
   data[idx] = q;
+}
+
+// Same as above for 6-10 blocked qubits.
+template <typename data_t>
+__global__ void dev_apply_shared_memory_blocked_gates(
+    thrust::complex<data_t> *data, int num_gates, int num_qubits,
+    const uint_t *qubits, const BlockedGateParams *params,
+    const thrust::complex<double> *matrix) {
+  __shared__ thrust::complex<data_t> buf[1024];
+  const uint_t tid = threadIdx.x;
+  const uint_t i = blockIdx.x * (uint_t)blockDim.x + tid;
+  const uint_t idx = blocked_gate_index(i, tid, num_qubits, qubits);
+
+  thrust::complex<data_t> q = data[idx];
+  q = blocked_gates_exchange<data_t>(q, idx, tid, num_gates, params, matrix,
+                                     buf);
+  data[idx] = q;
+}
+
+#ifdef AER_THRUST_CUDA
+
+__device__ __forceinline__ void mega_wait_flag(const unsigned *flag) {
+  unsigned v;
+  do {
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(flag)
+                 : "memory");
+  } while (v == 0);
+}
+
+__device__ __forceinline__ void mega_set_flag(unsigned *flag) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(flag), "r"(1u)
+               : "memory");
+}
+
+
+__device__ __forceinline__ uint_t mega_tile_of(uint_t idx,
+                                               const MegaRegion &reg,
+                                               int log_threads) {
+  uint_t x = idx;
+  for (int j = (int)reg.nq - 1; j >= 0; j--) {
+    const uint_t q = reg.qubits[j];
+    x = ((x >> (q + 1)) << q) | (x & ((1ull << q) - 1));
+  }
+  return x >> (log_threads - (int)reg.nq);
 }
 
 template <typename data_t>
-__global__ void
-dev_apply_shared_memory_blocked_gates(thrust::complex<data_t> *data,
-                                      int num_gates, int num_qubits,
-                                      uint_t *qubits, BlockedGateParams *params,
-                                      thrust::complex<double> *matrix) {
+__global__ void __launch_bounds__(1024)
+    dev_apply_megakernel(thrust::complex<data_t> *data, uint_t size,
+                         int num_regions, const MegaRegion *regions,
+                         const BlockedGateParams *gates,
+                         const thrust::complex<double> *coeffs,
+                         unsigned *flags) {
+  namespace cg = cooperative_groups;
   __shared__ thrust::complex<data_t> buf[1024];
-  uint_t i, idx, ii, t, offset;
-  uint_t j, laneID, iPair;
-  thrust::complex<data_t> q, qp;
-  thrust::complex<double> m0, m1;
-  data_t qr, qi;
-  int nElem;
-  thrust::complex<double> *matrix_load;
+  const uint_t tid = threadIdx.x;
+  const uint_t num_blocks = size / blockDim.x;
+  const int log_threads = __ffs(blockDim.x) - 1;
 
-  i = blockIdx.x * blockDim.x + threadIdx.x;
-
-  laneID = threadIdx.x;
-
-  // index for this thread
-  idx = 0;
-  ii = i >> num_qubits;
-  for (j = 0; j < num_qubits; j++) {
-    offset = (1ull << qubits[j]);
-    t = ii & (offset - 1);
-    idx += t;
-    ii = (ii - t) << 1;
-
-    if (((laneID >> j) & 1) != 0) {
-      idx += offset;
+  for (int r = 0; r < num_regions; r++) {
+    const MegaRegion &reg = regions[r];
+    for (uint_t b = blockIdx.x; b < num_blocks; b += gridDim.x) {
+      const uint_t i = b * blockDim.x + tid;
+      const uint_t idx = blocked_gate_index(i, tid, (int)reg.nq, reg.qubits);
+      if (flags && r > 0) {
+        const uint_t tile = mega_tile_of(idx, regions[r - 1], log_threads);
+        const unsigned same = __match_any_sync(0xffffffffu, tile);
+        if ((unsigned)(__ffs(same) - 1) == (tid & 31))
+          mega_wait_flag(flags + (uint_t)(r - 1) * num_blocks + tile);
+        __syncwarp();
+      }
+      thrust::complex<data_t> q = data[idx];
+      q = blocked_gates_exchange<data_t>(q, idx, tid, (int)reg.num_gates,
+                                         gates + reg.gate_off,
+                                         coeffs + reg.coeff_off, buf);
+      data[idx] = q;
+      if (flags && r + 1 < num_regions) {
+        __syncthreads();
+        if (tid == 0) {
+          __threadfence();
+          mega_set_flag(flags + (uint_t)r * num_blocks + b);
+        }
+      }
     }
+    if (!flags && r + 1 < num_regions)
+      cg::this_grid().sync();
   }
-  idx += ii;
-
-  q = data[idx];
-
-  for (j = 0; j < num_gates; j++) {
-    iPair = laneID ^ (1ull << params[j].qubit_);
-
-    if (params[j].qubit_ < 5) {
-      // warp shuffle to get pair amplitude
-      qr = q.real();
-      qi = q.imag();
-      qr = __shfl_sync(0xffffffff, qr, iPair & (_WS - 1), 32);
-      qi = __shfl_sync(0xffffffff, qi, iPair & (_WS - 1), 32);
-      qp = thrust::complex<data_t>(qr, qi);
-    } else {
-      __syncthreads();
-      buf[laneID] = q;
-      __syncthreads();
-      qp = buf[iPair];
-    }
-
-    matrix_load = matrix;
-    nElem = 0;
-
-    switch (params[j].gate_) {
-    case 'x':
-      m0 = 0.0;
-      m1 = 1.0;
-      break;
-    case 'y':
-      m0 = 0.0;
-      if (iPair > laneID)
-        m1 = thrust::complex<double>(0.0, -1.0);
-      else
-        m1 = thrust::complex<double>(0.0, 1.0);
-      break;
-    case 'p':
-      nElem = 1;
-      matrix += 1;
-      m1 = 0.0;
-      break;
-    case 'd':
-      nElem = 2;
-      matrix += 2;
-      m1 = 0.0;
-      break;
-    default:
-      nElem = 4;
-      matrix += 4;
-      break;
-    }
-
-    if (iPair < laneID) {
-      matrix_load += (nElem >> 1);
-    }
-    if (nElem > 0)
-      m0 = *(matrix_load);
-    if (nElem > 2)
-      m1 = *(matrix_load + 1);
-
-    if ((idx & params[j].mask_) == params[j].mask_) { // handling control bits
-      q = m0 * q + m1 * qp;
-    }
-  }
-
-  data[idx] = q;
 }
+#endif // AER_THRUST_CUDA
 
+#endif // AER_THRUST_GPU
+
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::launch_blocked_gates(
+    uint_t iChunk, uint_t nq, const uint_t *qubits,
+    const BlockedGateParams *gates, uint_t ngates,
+    const std::complex<double> *coeffs, uint_t ncoeffs) {
+#ifdef AER_THRUST_GPU
+  set_device();
+
+  uint_t *pQubits = param_pointer(iChunk);
+  BlockedGateParams *pParams = (BlockedGateParams *)(pQubits + nq);
+  thrust::complex<double> *pMatrix = matrix_pointer(iChunk);
+
+
+  cudaMemcpyAsync(pQubits, qubits, nq * sizeof(uint_t), cudaMemcpyHostToDevice,
+                  stream(iChunk));
+  cudaMemcpyAsync(pParams, gates, ngates * sizeof(BlockedGateParams),
+                  cudaMemcpyHostToDevice, stream(iChunk));
+  if (ncoeffs > 0) {
+    cudaMemcpyAsync(pMatrix, coeffs, ncoeffs * sizeof(thrust::complex<double>),
+                    cudaMemcpyHostToDevice, stream(iChunk));
+  }
+
+  uint_t size;
+  if (num_matrices_ == 1) {
+    size = this->num_chunks_ << this->chunk_bits_;
+  } else {
+    size = 1ull << this->chunk_bits_;
+  }
+
+  uint_t nt = (nq < 6) ? 256 : std::max<uint_t>(256, 1ull << nq);
+  uint_t nb = 1;
+  if (nt > size) {
+    nt = size;
+  } else {
+    nb = (size + nt - 1) / nt;
+  }
+
+  if (nq < 6) {
+    dev_apply_register_blocked_gates<data_t><<<nb, nt, 0, stream(iChunk)>>>(
+        chunk_pointer(iChunk), ngates, nq, pQubits, pParams, pMatrix);
+  } else {
+    dev_apply_shared_memory_blocked_gates<data_t>
+        <<<nb, nt, 0, stream(iChunk)>>>(chunk_pointer(iChunk), ngates, nq,
+                                        pQubits, pParams, pMatrix);
+  }
 #endif
+}
 
 // do all gates stored in queue
 template <typename data_t>
@@ -1319,57 +1444,252 @@ void DeviceChunkContainer<data_t>::apply_blocked_gates(uint_t iChunk) {
     iBlock = iChunk;
   }
 
+  if (mega_active_ && iChunk == 0) {
+    close_mega_region(iBlock);
+    return;
+  }
+
   if (num_blocked_gates_[iBlock] == 0)
     return;
 
 #ifdef AER_THRUST_GPU
-
-  uint_t size;
-  uint_t *pQubits;
-  BlockedGateParams *pParams;
-  thrust::complex<double> *pMatrix;
-
-  set_device();
-
-  pQubits = param_pointer(iChunk);
-  pParams = (BlockedGateParams *)(param_pointer(iChunk) +
-                                  num_blocked_qubits_[iBlock]);
-  pMatrix = matrix_pointer(iChunk);
-
-  if (num_matrices_ == 1) {
-    size = this->num_chunks_ << this->chunk_bits_;
-  } else {
-    size = 1ull << this->chunk_bits_;
-  }
-  uint_t nt, nb;
-  nt = size;
-  nb = 1;
-  if (nt > 1024) {
-    nb = (nt + 1024 - 1) / 1024;
-    nt = 1024;
-  }
-
-  if (num_blocked_qubits_[iBlock] < 6) {
-    // using register blocking (<=5 qubits)
-    dev_apply_register_blocked_gates<data_t>
-        <<<nb, nt,
-           num_blocked_matrix_[iChunk] * sizeof(thrust::complex<double>),
-           stream(iChunk)>>>(chunk_pointer(iChunk), num_blocked_gates_[iBlock],
-                             num_blocked_qubits_[iBlock],
-                             num_blocked_matrix_[iBlock], pQubits, pParams,
-                             pMatrix);
-  } else {
-    // using shared memory blocking (<=10 qubits)
-    dev_apply_shared_memory_blocked_gates<data_t>
-        <<<nb, nt, 1024 * sizeof(thrust::complex<data_t>), stream(iChunk)>>>(
-            chunk_pointer(iChunk), num_blocked_gates_[iBlock],
-            num_blocked_qubits_[iBlock], pQubits, pParams, pMatrix);
-  }
-
+  auto &staged_params = blocked_params_host_[iBlock];
+  auto &staged_matrix = blocked_matrix_host_[iBlock];
+  launch_blocked_gates(iChunk, num_blocked_qubits_[iBlock],
+                       &blocked_qubits_holder_[iBlock * QV_MAX_REGISTERS],
+                       staged_params.data(), staged_params.size(),
+                       staged_matrix.data(), staged_matrix.size());
+  staged_params.clear();
+  staged_matrix.clear();
 #endif
 
   num_blocked_gates_[iBlock] = 0;
   num_blocked_matrix_[iBlock] = 0;
+}
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::close_mega_region(uint_t iBlock) {
+  if (num_blocked_gates_[iBlock] == 0)
+    return;
+
+  auto &staged_params = blocked_params_host_[iBlock];
+  auto &staged_matrix = blocked_matrix_host_[iBlock];
+
+  MegaRegion region;
+  region.nq = num_blocked_qubits_[iBlock];
+  region.num_gates = staged_params.size();
+  region.gate_off = mega_gates_.size();
+  region.coeff_off = mega_coeffs_.size();
+  for (uint_t i = 0; i < QV_MAX_REGISTERS; i++) {
+    region.qubits[i] =
+        (i < region.nq) ? blocked_qubits_holder_[iBlock * QV_MAX_REGISTERS + i]
+                        : 0;
+  }
+  mega_regions_.push_back(region);
+  mega_gates_.insert(mega_gates_.end(), staged_params.begin(),
+                     staged_params.end());
+  mega_coeffs_.insert(mega_coeffs_.end(), staged_matrix.begin(),
+                      staged_matrix.end());
+
+  staged_params.clear();
+  staged_matrix.clear();
+  num_blocked_gates_[iBlock] = 0;
+  num_blocked_matrix_[iBlock] = 0;
+}
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::begin_megakernel(uint_t iChunk,
+                                                    bool dataflow) {
+  mega_active_ = false;
+  mega_dataflow_ = dataflow;
+#ifdef AER_THRUST_CUDA
+  if (iChunk != 0 || this->num_chunks_ != 1 || this->chunk_bits_ < 5)
+    return;
+  if (mega_coop_supported_ < 0) {
+    int value = 0;
+    set_device();
+    if (cudaDeviceGetAttribute(&value, cudaDevAttrCooperativeLaunch,
+                               device_id_) != cudaSuccess) {
+      cudaGetLastError();
+      value = 0;
+    }
+    mega_coop_supported_ = (value != 0);
+  }
+  if (!mega_coop_supported_)
+    return;
+  mega_regions_.clear();
+  mega_gates_.clear();
+  mega_coeffs_.clear();
+  mega_active_ = true;
+#endif
+}
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::end_megakernel(uint_t iChunk) {
+  if (!mega_active_)
+    return;
+  close_mega_region(0);
+  mega_active_ = false;
+
+  if (!mega_regions_.empty()) {
+    launch_megakernel(iChunk);
+  }
+  mega_regions_.clear();
+  mega_gates_.clear();
+  mega_coeffs_.clear();
+}
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::run_mega_regions(uint_t iChunk,
+                                                    size_t first) {
+#ifdef AER_THRUST_GPU
+  for (size_t r = first; r < mega_regions_.size(); r++) {
+    const MegaRegion &region = mega_regions_[r];
+    uint_t qubits[QV_MAX_REGISTERS];
+    for (uint_t i = 0; i < region.nq; i++)
+      qubits[i] = region.qubits[i];
+
+    uint_t gate = region.gate_off;
+    uint_t coeff = region.coeff_off;
+    uint_t remaining = region.num_gates;
+    while (remaining > 0) {
+      const uint_t n = std::min<uint_t>(remaining, max_blocked_gates_);
+      uint_t ncoeffs = 0;
+      for (uint_t g = 0; g < n; g++)
+        ncoeffs += blocked_gate_num_coeffs(mega_gates_[gate + g].gate_);
+      launch_blocked_gates(iChunk, region.nq, qubits, &mega_gates_[gate], n,
+                           mega_coeffs_.data() + coeff, ncoeffs);
+      gate += n;
+      coeff += ncoeffs;
+      remaining -= n;
+    }
+  }
+#endif
+}
+
+template <typename data_t>
+void DeviceChunkContainer<data_t>::launch_megakernel(uint_t iChunk) {
+#ifdef AER_THRUST_CUDA
+  set_device();
+
+  const size_t num_regions = mega_regions_.size();
+  auto align = [](size_t x) { return (x + 15) & ~(size_t)15; };
+  const size_t off_gates = align(num_regions * sizeof(MegaRegion));
+  const size_t off_coeffs =
+      align(off_gates + mega_gates_.size() * sizeof(BlockedGateParams));
+  const size_t total =
+      off_coeffs + mega_coeffs_.size() * sizeof(thrust::complex<double>);
+
+  if (total > mega_dev_cap_) {
+    if (mega_dev_buf_)
+      cudaFree(mega_dev_buf_);
+    mega_dev_buf_ = nullptr;
+    mega_dev_cap_ = 0;
+    const size_t cap = std::max<size_t>(total, 4096);
+    if (cudaMalloc(&mega_dev_buf_, cap) != cudaSuccess) {
+      cudaGetLastError();
+      mega_dev_buf_ = nullptr;
+      run_mega_regions(iChunk, 0);
+      return;
+    }
+    mega_dev_cap_ = cap;
+  }
+
+  std::vector<unsigned char> packed(total);
+  memcpy(packed.data(), mega_regions_.data(), num_regions * sizeof(MegaRegion));
+  memcpy(packed.data() + off_gates, mega_gates_.data(),
+         mega_gates_.size() * sizeof(BlockedGateParams));
+  if (!mega_coeffs_.empty())
+    memcpy(packed.data() + off_coeffs, mega_coeffs_.data(),
+           mega_coeffs_.size() * sizeof(thrust::complex<double>));
+  if (cudaMemcpyAsync(mega_dev_buf_, packed.data(), total,
+                      cudaMemcpyHostToDevice, stream(iChunk)) != cudaSuccess) {
+    cudaGetLastError();
+    run_mega_regions(iChunk, 0);
+    return;
+  }
+
+  const uint_t size = 1ull << this->chunk_bits_;
+  uint_t nt = 256;
+  for (const auto &region : mega_regions_)
+    nt = std::max<uint_t>(nt, 1ull << region.nq);
+  nt = std::min<uint_t>(nt, size);
+
+  int blocks_per_sm = 0;
+  int num_sm = 0;
+  cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &blocks_per_sm, dev_apply_megakernel<data_t>, (int)nt, 0);
+  cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, device_id_);
+  const uint_t grid =
+      std::min<uint_t>((uint_t)blocks_per_sm * num_sm, size / nt);
+  if (grid == 0) {
+    cudaGetLastError();
+    run_mega_regions(iChunk, 0);
+    return;
+  }
+
+  const uint_t state_bytes = size * sizeof(thrust::complex<data_t>);
+  size_t per_launch =
+      std::max<uint_t>(1, (32ull << 30) / std::max<uint_t>(state_bytes, 1));
+
+  const uint_t num_tiles = size / nt;
+  bool use_flags = mega_dataflow_;
+  if (use_flags) {
+    constexpr size_t kMaxFlagBytes = 64ull << 20;
+    const size_t regions_fit = kMaxFlagBytes / (num_tiles * sizeof(unsigned));
+    if (regions_fit < 2) {
+      use_flags = false; // too many tiles: use grid synchronization
+    } else {
+      per_launch = std::min<size_t>(per_launch, regions_fit);
+      const size_t need = std::min<size_t>(per_launch, num_regions) *
+                          num_tiles * sizeof(unsigned);
+      if (need > mega_flags_cap_) {
+        if (mega_flags_)
+          cudaFree(mega_flags_);
+        mega_flags_ = nullptr;
+        mega_flags_cap_ = 0;
+        if (cudaMalloc((void **)&mega_flags_, need) != cudaSuccess) {
+          cudaGetLastError();
+          mega_flags_ = nullptr;
+          use_flags = false;
+        } else {
+          mega_flags_cap_ = need;
+        }
+      }
+    }
+  }
+
+  thrust::complex<data_t> *data = chunk_pointer(iChunk);
+  const MegaRegion *dev_regions = (const MegaRegion *)mega_dev_buf_;
+  const BlockedGateParams *dev_gates =
+      (const BlockedGateParams *)((char *)mega_dev_buf_ + off_gates);
+  const thrust::complex<double> *dev_coeffs =
+      (const thrust::complex<double> *)((char *)mega_dev_buf_ + off_coeffs);
+
+  for (size_t first = 0; first < num_regions; first += per_launch) {
+    uint_t arg_size = size;
+    int arg_num = (int)std::min<size_t>(per_launch, num_regions - first);
+    const MegaRegion *arg_regions = dev_regions + first;
+    unsigned *arg_flags = use_flags ? mega_flags_ : nullptr;
+    if (use_flags) {
+      cudaMemsetAsync(mega_flags_, 0,
+                      (size_t)arg_num * num_tiles * sizeof(unsigned),
+                      stream(iChunk));
+    }
+    void *args[] = {&data,      &arg_size,   &arg_num,  &arg_regions,
+                    &dev_gates, &dev_coeffs, &arg_flags};
+    cudaError_t err = cudaLaunchCooperativeKernel(
+        reinterpret_cast<const void *>(&dev_apply_megakernel<data_t>),
+        dim3(grid), dim3(nt), args, 0, stream(iChunk));
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      run_mega_regions(iChunk, first);
+      return;
+    }
+  }
+#else
+  run_mega_regions(iChunk, 0);
+#endif
 }
 
 template <typename data_t>

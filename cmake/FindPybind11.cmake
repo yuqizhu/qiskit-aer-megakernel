@@ -91,7 +91,7 @@ function(basic_pybind11_add_module target_name)
     set_target_properties(${target_name} PROPERTIES CXX_VISIBILITY_PRESET "hidden")
     set_target_properties(${target_name} PROPERTIES CUDA_VISIBILITY_PRESET "hidden")
     set_target_properties(${target_name} PROPERTIES
-        CXX_STANDARD 14
+        CXX_STANDARD 17
         LINKER_LANGUAGE CXX)
     # Warning: Do not merge PROPERTIES when one of the variables can be empty, it breaks
     # the rest of the properties so they are not properly added.

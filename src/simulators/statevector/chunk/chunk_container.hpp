@@ -85,6 +85,14 @@ struct BlockedGateParams {
   unsigned char qubit_;
 };
 
+struct MegaRegion {
+  uint32_t nq;
+  uint32_t num_gates;
+  uint32_t gate_off; 
+  uint32_t coeff_off; 
+  uint32_t qubits[QV_MAX_REGISTERS];
+};
+
 //============================================================================
 // chunk container base class
 //============================================================================
@@ -240,6 +248,9 @@ public:
 
   // do all gates stored in queue
   virtual void apply_blocked_gates(uint_t iChunk) { ; }
+
+  virtual void begin_megakernel(uint_t iChunk, bool dataflow) { ; }
+  virtual void end_megakernel(uint_t iChunk) { ; }
 
   // queue gate for blocked execution
   virtual void queue_blocked_gate(uint_t iChunk, char gate, uint_t qubit,

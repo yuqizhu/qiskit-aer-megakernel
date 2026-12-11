@@ -155,6 +155,8 @@ public:
   // blocking
   void enter_register_blocking(const reg_t &qubits);
   void leave_register_blocking(void);
+  void begin_megakernel(bool dataflow);
+  void end_megakernel(void);
 
   // prepare buffer for MPI send/recv
   thrust::complex<data_t> *send_buffer(uint_t &size_in_byte);
@@ -1100,14 +1102,30 @@ void QubitVectorThrust<data_t>::release_chunk(bool write_back) const {
 
 template <typename data_t>
 void QubitVectorThrust<data_t>::enter_register_blocking(const reg_t &qubits) {
+  if (chunk_.device() < 0)
+    return;
   register_blocking_ = true;
   chunk_.set_blocked_qubits(qubits);
 }
 
 template <typename data_t>
 void QubitVectorThrust<data_t>::leave_register_blocking(void) {
+  if (!register_blocking_)
+    return;
   chunk_.apply_blocked_gates();
   register_blocking_ = false;
+}
+
+template <typename data_t>
+void QubitVectorThrust<data_t>::begin_megakernel(bool dataflow) {
+  if (chunk_.device() >= 0)
+    chunk_.begin_megakernel(dataflow);
+}
+
+template <typename data_t>
+void QubitVectorThrust<data_t>::end_megakernel(void) {
+  if (chunk_.device() >= 0)
+    chunk_.end_megakernel();
 }
 
 template <typename data_t>
@@ -1921,6 +1939,24 @@ void QubitVectorThrust<data_t>::apply_rotation(const reg_t &qubits,
   uint_t count = get_chunk_count();
   if (count == 0)
     return;
+
+  if (register_blocking_ &&
+      (r == Rotation::x || r == Rotation::y || r == Rotation::z)) {
+    uint_t mask = 0;
+    for (uint_t i = 0; i < qubits.size() - 1; i++) {
+      mask |= (1ull << qubits[i]);
+    }
+    const uint_t target = qubits[qubits.size() - 1];
+    if (r == Rotation::z) {
+      const auto diag = Linalg::VMatrix::rz_diag(theta);
+      chunk_.queue_blocked_gate('d', target, mask, &diag[0]);
+    } else {
+      const auto mat = (r == Rotation::x) ? Linalg::VMatrix::rx(theta)
+                                          : Linalg::VMatrix::ry(theta);
+      chunk_.queue_blocked_gate('u', target, mask, &mat[0]);
+    }
+    return;
+  }
 
   chunk_.apply_rotation(qubits, r, theta, count);
 }

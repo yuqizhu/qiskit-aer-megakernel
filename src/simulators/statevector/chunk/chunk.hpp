@@ -288,6 +288,13 @@ public:
     chunk_container_.lock()->apply_blocked_gates(chunk_pos_);
   }
 
+  void begin_megakernel(bool dataflow) {
+    chunk_container_.lock()->begin_megakernel(chunk_pos_, dataflow);
+  }
+  void end_megakernel(void) {
+    chunk_container_.lock()->end_megakernel(chunk_pos_);
+  }
+
   // queue gate for blocked execution
   void queue_blocked_gate(char gate, uint_t qubit, uint_t mask,
                           const std::complex<double> *pMat = nullptr) {

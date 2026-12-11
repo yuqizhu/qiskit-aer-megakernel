@@ -286,6 +286,15 @@ class AerSimulator(AerBackend):
       number of active circuit qubits is greater than this value batching of
       simulation shots will not be used. (Default: 16).
 
+    * ``megakernel_enable`` (bool): This option enables "megakernel" execution
+      of GPU statevector simulations. 
+
+    * ``megakernel_max_qubits`` (int): Maximum number of distinct target.
+
+    * ``megakernel_cooperative`` (bool): This option enables "megakernel_cooperative" execution
+      of GPU statevector simulations. 
+
+
     * ``num_threads_per_device`` (int): This option sets the number of
       threads per device. For GPU simulation, this value sets number of
       threads per GPU. This parameter is used to optimize Pauli noise
@@ -792,6 +801,11 @@ class AerSimulator(AerBackend):
             batched_shots_gpu=False,
             batched_shots_gpu_max_qubits=16,
             num_threads_per_device=1,
+            # megakernel options (GPU statevector only)
+            megakernel_enable=False,
+            megakernel_max_qubits=10,
+            megakernel_cooperative=True,
+            megakernel_dataflow=False,
             # multi-shot branching
             shot_branching_enable=False,
             shot_branching_sampling_enable=False,

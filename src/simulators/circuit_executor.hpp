@@ -27,6 +27,7 @@
 
 #include "transpile/cacheblocking.hpp"
 #include "transpile/fusion.hpp"
+#include "transpile/megakernel.hpp"
 
 #include "simulators/state.hpp"
 
@@ -161,6 +162,21 @@ protected:
   // method, circuit and config
   Transpile::Fusion transpile_fusion(const Operations::OpSet &opset,
                                      const Config &config) const;
+
+  virtual bool megakernel_supported() const { return false; }
+
+  bool megakernel_enabled(const Circuit &circ, const Config &config) const;
+
+  void limit_fusion_for_megakernel(Transpile::Fusion &fusion_pass,
+                                   const Circuit &circ,
+                                   const Config &config) const {
+    if (megakernel_enabled(circ, config))
+      fusion_pass.max_qubit = std::min<uint_t>(fusion_pass.max_qubit, 1);
+  }
+
+  void transpile_megakernel(Circuit &circ, const Config &config,
+                            const state_t &state,
+                            ExperimentResult &result) const;
 
   // return maximum number of qubits for matrix
   int_t get_max_matrix_qubits(const Circuit &circ) const;
@@ -742,9 +758,11 @@ void Executor<state_t>::run_circuit_with_sampling(Circuit &circ,
   state_t dummy_state;
 
   auto fusion_pass = transpile_fusion(circ.opset(), config);
+  limit_fusion_for_megakernel(fusion_pass, circ, config);
   ExperimentResult fusion_result;
   fusion_pass.optimize_circuit(circ, dummy_noise, dummy_state.opset(),
                                fusion_result);
+  transpile_megakernel(circ, config, dummy_state, fusion_result);
   auto max_bits = get_max_matrix_qubits(circ);
 
   auto first_meas = circ.first_measure_pos; // Position of first measurement op
@@ -856,8 +874,10 @@ void Executor<state_t>::run_circuit_shots(
     state_t dummy_state;
     ExperimentResult fusion_result;
     auto fusion_pass = transpile_fusion(circ.opset(), config);
+    limit_fusion_for_megakernel(fusion_pass, circ, config);
     fusion_pass.optimize_circuit(circ, dummy_noise, dummy_state.opset(),
                                  fusion_result);
+    transpile_megakernel(circ, config, dummy_state, fusion_result);
     for (uint_t i = 0; i < circ.num_bind_params; i++) {
       ExperimentResult &result = *(result_it + i);
       result.metadata.copy(fusion_result.metadata);
@@ -885,6 +905,7 @@ void Executor<state_t>::run_circuit_shots(
     e_shot = num_local_shots * (i + 1) / par_shots;
 
     auto fusion_pass = transpile_fusion(circ.opset(), config);
+    limit_fusion_for_megakernel(fusion_pass, circ, config);
 
     // Set state config
     state.set_config(config);
@@ -915,6 +936,7 @@ void Executor<state_t>::run_circuit_shots(
         circ_opt = noise.sample_noise(circ, rng);
         fusion_pass.optimize_circuit(circ_opt, dummy_noise, state.opset(),
                                      result);
+        transpile_megakernel(circ_opt, config, state, result);
         int max_bits = get_max_matrix_qubits(circ_opt);
         state.set_max_matrix_qubits(
             std::max(max_bits, (int)fusion_pass.max_qubit));
@@ -1284,6 +1306,28 @@ Executor<state_t>::transpile_fusion(const Operations::OpSet &opset,
   // Override default fusion settings with custom config
   fusion_pass.set_config(config);
   return fusion_pass;
+}
+
+template <class state_t>
+bool Executor<state_t>::megakernel_enabled(const Circuit &circ,
+                                           const Config &config) const {
+  if (!config.megakernel_enable || !megakernel_supported() ||
+      sim_device_ != Device::GPU || circ.num_bind_params > 1)
+    return false;
+  return true;
+}
+
+template <class state_t>
+void Executor<state_t>::transpile_megakernel(Circuit &circ,
+                                             const Config &config,
+                                             const state_t &state,
+                                             ExperimentResult &result) const {
+  if (!megakernel_enabled(circ, config))
+    return;
+  Transpile::Megakernel megakernel_pass;
+  megakernel_pass.set_config(config);
+  Noise::NoiseModel dummy_noise;
+  megakernel_pass.optimize_circuit(circ, dummy_noise, state.opset(), result);
 }
 
 template <class state_t>

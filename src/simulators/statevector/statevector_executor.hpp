@@ -51,6 +51,8 @@ public:
 protected:
   void set_config(const Config &config) override;
 
+  bool megakernel_supported() const override { return true; }
+
   bool shot_branching_supported(void) override { return true; }
 
   // apply parallel operations
@@ -369,6 +371,12 @@ bool Executor<state_t>::apply_batched_op(const int_t istate,
       Base::states_[istate].qreg().enter_register_blocking(op.qubits);
     } else if (op.name == "end_register_blocking") {
       Base::states_[istate].qreg().leave_register_blocking();
+    } else if (op.name == "begin_megakernel" ||
+               op.name == "begin_megakernel_dataflow") {
+      Base::states_[istate].qreg().begin_megakernel(
+          op.name == "begin_megakernel_dataflow");
+    } else if (op.name == "end_megakernel") {
+      Base::states_[istate].qreg().end_megakernel();
     } else {
       return false;
     }
@@ -438,10 +446,6 @@ void Executor<state_t>::initialize_qreg(uint_t num_qubits) {
   uint_t i;
 
   for (i = 0; i < Base::states_.size(); i++) {
-    // apply the OpenMP settings (parallel_state_update, threshold) to each
-    // chunk before set_num_qubits, as State::initialize_qreg does; without
-    // this every chunk's QubitVector runs single threaded
-    Base::states_[i].initialize_omp();
     Base::states_[i].qreg().set_num_qubits(BasePar::chunk_bits_);
   }
 

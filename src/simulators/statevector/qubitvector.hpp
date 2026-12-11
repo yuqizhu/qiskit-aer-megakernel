@@ -156,6 +156,8 @@ public:
   // blocking
   void enter_register_blocking(const reg_t &qubits) {}
   void leave_register_blocking(void) {}
+  void begin_megakernel(bool dataflow) {}
+  void end_megakernel(void) {}
 
   // prepare buffer for MPI send/recv
   std::complex<data_t> *send_buffer(uint_t &size_in_byte);
