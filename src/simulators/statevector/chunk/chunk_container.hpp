@@ -249,7 +249,7 @@ public:
   // do all gates stored in queue
   virtual void apply_blocked_gates(uint_t iChunk) { ; }
 
-  virtual void begin_megakernel(uint_t iChunk, bool dataflow) { ; }
+  virtual void begin_megakernel(uint_t iChunk) { ; }
   virtual void end_megakernel(uint_t iChunk) { ; }
 
   // queue gate for blocked execution

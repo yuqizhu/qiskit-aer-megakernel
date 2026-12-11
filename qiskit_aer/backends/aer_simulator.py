@@ -805,7 +805,6 @@ class AerSimulator(AerBackend):
             megakernel_enable=False,
             megakernel_max_qubits=10,
             megakernel_cooperative=True,
-            megakernel_dataflow=False,
             # multi-shot branching
             shot_branching_enable=False,
             shot_branching_sampling_enable=False,

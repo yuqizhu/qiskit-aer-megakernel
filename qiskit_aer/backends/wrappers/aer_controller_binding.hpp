@@ -195,7 +195,6 @@ void bind_aer_controller(MODULE m) {
                            &Config::megakernel_max_qubits);
   aer_config.def_readwrite("megakernel_cooperative",
                            &Config::megakernel_cooperative);
-  aer_config.def_readwrite("megakernel_dataflow", &Config::megakernel_dataflow);
   // # multi-shot branching
   aer_config.def_readwrite("shot_branching_enable",
                            &Config::shot_branching_enable);
@@ -528,12 +527,11 @@ void bind_aer_controller(MODULE m) {
             write_value(83, config.runtime_parameter_bind_enable),
             write_value(84, config.megakernel_enable),
             write_value(85, config.megakernel_max_qubits),
-            write_value(86, config.megakernel_cooperative),
-            write_value(87, config.megakernel_dataflow));
+            write_value(86, config.megakernel_cooperative));
       },
       [](py::tuple t) {
         AER::Config config;
-        if (t.size() != 88)
+        if (t.size() != 87)
           throw std::runtime_error("Invalid serialization format.");
 
         read_value(t, 0, config.shots);
@@ -628,7 +626,6 @@ void bind_aer_controller(MODULE m) {
         read_value(t, 84, config.megakernel_enable);
         read_value(t, 85, config.megakernel_max_qubits);
         read_value(t, 86, config.megakernel_cooperative);
-        read_value(t, 87, config.megakernel_dataflow);
         return config;
       }));
 }

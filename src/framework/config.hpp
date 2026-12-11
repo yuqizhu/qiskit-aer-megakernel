@@ -104,7 +104,6 @@ struct Config {
   bool megakernel_enable = false;
   uint_t megakernel_max_qubits = 10;
   bool megakernel_cooperative = true;
-  bool megakernel_dataflow = false;
   // # multi-shot branching
   bool shot_branching_enable = false;
   bool shot_branching_sampling_enable = false;
@@ -216,7 +215,6 @@ struct Config {
     megakernel_enable = false;
     megakernel_max_qubits = 10;
     megakernel_cooperative = true;
-    megakernel_dataflow = false;
     // # multi-shot branching
     shot_branching_enable = false;
     shot_branching_sampling_enable = false;
@@ -339,7 +337,6 @@ struct Config {
     megakernel_enable = other.megakernel_enable;
     megakernel_max_qubits = other.megakernel_max_qubits;
     megakernel_cooperative = other.megakernel_cooperative;
-    megakernel_dataflow = other.megakernel_dataflow;
     // # multi-shot branching
     shot_branching_enable = other.shot_branching_enable;
     shot_branching_sampling_enable = other.shot_branching_sampling_enable;
@@ -482,7 +479,6 @@ inline void from_json(const json_t &js, Config &config) {
   get_value(config.megakernel_enable, "megakernel_enable", js);
   get_value(config.megakernel_max_qubits, "megakernel_max_qubits", js);
   get_value(config.megakernel_cooperative, "megakernel_cooperative", js);
-  get_value(config.megakernel_dataflow, "megakernel_dataflow", js);
   // # multi-shot branching
   get_value(config.shot_branching_enable, "shot_branching_enable", js);
   get_value(config.shot_branching_sampling_enable,

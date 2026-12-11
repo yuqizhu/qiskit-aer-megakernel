@@ -26,7 +26,6 @@ public:
 
   uint_t max_qubits = kMaxQubits;
   bool cooperative = true;
-  bool dataflow = false;
   uint_t min_gates = 2;
 
 private:
@@ -38,7 +37,6 @@ void Megakernel::set_config(const Config &config) {
   max_qubits = std::min<uint_t>(
       std::max<uint_t>(config.megakernel_max_qubits, 1), kMaxQubits);
   cooperative = config.megakernel_cooperative;
-  dataflow = config.megakernel_dataflow;
 }
 
 bool Megakernel::is_blockable(const Operations::Op &op, uint_t &target) const {
@@ -147,9 +145,7 @@ void Megakernel::optimize_circuit(Circuit &circ, Noise::NoiseModel &noise,
     // several regions can share one cooperative launch
     const bool use_launch = this->cooperative && region_targets.size() > 1;
     if (use_launch)
-      insert_sim_op(out,
-                    dataflow ? "begin_megakernel_dataflow" : "begin_megakernel",
-                    reg_t());
+      insert_sim_op(out, "begin_megakernel", reg_t());
     for (size_t r = 0; r < region_targets.size(); ++r) {
       insert_sim_op(out, "begin_register_blocking", region_targets[r]);
       out.insert(out.end(), ops.begin() + begins[r],
@@ -177,8 +173,6 @@ void Megakernel::optimize_circuit(Circuit &circ, Noise::NoiseModel &noise,
   result.metadata.add(num_launches, "megakernel", "num_launches");
   result.metadata.add(max_qubits, "megakernel", "max_qubits");
   result.metadata.add(this->cooperative, "megakernel", "cooperative");
-  result.metadata.add(this->cooperative && this->dataflow, "megakernel",
-                      "dataflow");
 }
 } // namespace Transpile
 } // namespace AER

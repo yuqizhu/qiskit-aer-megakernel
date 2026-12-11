@@ -533,10 +533,8 @@ void State<statevec_t>::apply_op(const Operations::Op &op,
         BaseState::qreg_.enter_register_blocking(op.qubits);
       } else if (op.name == "end_register_blocking") {
         BaseState::qreg_.leave_register_blocking();
-      } else if (op.name == "begin_megakernel" ||
-                 op.name == "begin_megakernel_dataflow") {
-        BaseState::qreg_.begin_megakernel(op.name ==
-                                          "begin_megakernel_dataflow");
+      } else if (op.name == "begin_megakernel") {
+        BaseState::qreg_.begin_megakernel();
       } else if (op.name == "end_megakernel") {
         BaseState::qreg_.end_megakernel();
       }

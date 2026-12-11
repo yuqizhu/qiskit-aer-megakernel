@@ -288,8 +288,8 @@ public:
     chunk_container_.lock()->apply_blocked_gates(chunk_pos_);
   }
 
-  void begin_megakernel(bool dataflow) {
-    chunk_container_.lock()->begin_megakernel(chunk_pos_, dataflow);
+  void begin_megakernel(void) {
+    chunk_container_.lock()->begin_megakernel(chunk_pos_);
   }
   void end_megakernel(void) {
     chunk_container_.lock()->end_megakernel(chunk_pos_);

@@ -156,7 +156,7 @@ public:
   // blocking
   void enter_register_blocking(const reg_t &qubits) {}
   void leave_register_blocking(void) {}
-  void begin_megakernel(bool dataflow) {}
+  void begin_megakernel(void) {}
   void end_megakernel(void) {}
 
   // prepare buffer for MPI send/recv

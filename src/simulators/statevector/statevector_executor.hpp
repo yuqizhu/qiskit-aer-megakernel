@@ -371,10 +371,8 @@ bool Executor<state_t>::apply_batched_op(const int_t istate,
       Base::states_[istate].qreg().enter_register_blocking(op.qubits);
     } else if (op.name == "end_register_blocking") {
       Base::states_[istate].qreg().leave_register_blocking();
-    } else if (op.name == "begin_megakernel" ||
-               op.name == "begin_megakernel_dataflow") {
-      Base::states_[istate].qreg().begin_megakernel(
-          op.name == "begin_megakernel_dataflow");
+    } else if (op.name == "begin_megakernel") {
+      Base::states_[istate].qreg().begin_megakernel();
     } else if (op.name == "end_megakernel") {
       Base::states_[istate].qreg().end_megakernel();
     } else {

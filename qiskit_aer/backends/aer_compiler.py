@@ -578,7 +578,6 @@ BACKEND_RUN_ARG_TYPES = {
     "megakernel_enable": (bool, np.bool_),
     "megakernel_max_qubits": (int, np.integer),
     "megakernel_cooperative": (bool, np.bool_),
-    "megakernel_dataflow": (bool, np.bool_),
     "shot_branching_enable": (bool, np.bool_),
     "shot_branching_sampling_enable": (bool, np.bool_),
     "num_threads_per_device": (int, np.integer),

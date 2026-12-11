@@ -86,10 +86,7 @@ protected:
 
 
   bool mega_active_ = false;
-  bool mega_dataflow_ = false;     
-  unsigned *mega_flags_ = nullptr; 
-  size_t mega_flags_cap_ = 0;      
-  int mega_coop_supported_ = -1;  
+  int mega_coop_supported_ = -1; 
   std::vector<MegaRegion> mega_regions_;
   std::vector<BlockedGateParams> mega_gates_;
   std::vector<std::complex<double>> mega_coeffs_;
@@ -326,7 +323,7 @@ public:
   // do all gates stored in queue
   void apply_blocked_gates(uint_t iChunk);
 
-  void begin_megakernel(uint_t iChunk, bool dataflow);
+  void begin_megakernel(uint_t iChunk);
   void end_megakernel(uint_t iChunk);
 
   // queue gate for blocked execution
@@ -540,12 +537,6 @@ void DeviceChunkContainer<data_t>::Deallocate(void) {
     cudaFree(mega_dev_buf_);
     mega_dev_buf_ = nullptr;
     mega_dev_cap_ = 0;
-  }
-  if (mega_flags_) {
-    set_device();
-    cudaFree(mega_flags_);
-    mega_flags_ = nullptr;
-    mega_flags_cap_ = 0;
   }
   for (int i = 0; i < stream_.size(); i++)
     cudaStreamDestroy(stream_[i]);
@@ -1182,14 +1173,14 @@ blocked_gate_apply(const thrust::complex<data_t> &q,
   switch (gate) {
   case 'x':
     return qp;
-  case 'y': 
+  case 'y': // -i * partner for target=0, +i * partner for target=1
     return bit1 ? thrust::complex<data_t>(-qp.imag(), qp.real())
                 : thrust::complex<data_t>(qp.imag(), -qp.real());
-  case 'p': 
+  case 'p': // diag(1, phase)
     return bit1 ? q * blocked_coeff<data_t>(m[0]) : q;
   case 'd':
     return q * blocked_coeff<data_t>(m[bit1 ? 1 : 0]);
-  case 'r': { 
+  case 'r': { // real matrix: half of the multiplications of the general case
     const data_t a = static_cast<data_t>(m[bit1 ? 2 : 0].real());
     const data_t b = static_cast<data_t>(m[bit1 ? 3 : 1].real());
     return thrust::complex<data_t>(a * q.real() + b * qp.real(),
@@ -1308,73 +1299,30 @@ __global__ void dev_apply_shared_memory_blocked_gates(
 
 #ifdef AER_THRUST_CUDA
 
-__device__ __forceinline__ void mega_wait_flag(const unsigned *flag) {
-  unsigned v;
-  do {
-    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                 : "=r"(v)
-                 : "l"(flag)
-                 : "memory");
-  } while (v == 0);
-}
-
-__device__ __forceinline__ void mega_set_flag(unsigned *flag) {
-  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(flag), "r"(1u)
-               : "memory");
-}
-
-
-__device__ __forceinline__ uint_t mega_tile_of(uint_t idx,
-                                               const MegaRegion &reg,
-                                               int log_threads) {
-  uint_t x = idx;
-  for (int j = (int)reg.nq - 1; j >= 0; j--) {
-    const uint_t q = reg.qubits[j];
-    x = ((x >> (q + 1)) << q) | (x & ((1ull << q) - 1));
-  }
-  return x >> (log_threads - (int)reg.nq);
-}
-
 template <typename data_t>
 __global__ void __launch_bounds__(1024)
     dev_apply_megakernel(thrust::complex<data_t> *data, uint_t size,
                          int num_regions, const MegaRegion *regions,
                          const BlockedGateParams *gates,
-                         const thrust::complex<double> *coeffs,
-                         unsigned *flags) {
+                         const thrust::complex<double> *coeffs) {
   namespace cg = cooperative_groups;
   __shared__ thrust::complex<data_t> buf[1024];
   const uint_t tid = threadIdx.x;
   const uint_t num_blocks = size / blockDim.x;
-  const int log_threads = __ffs(blockDim.x) - 1;
 
   for (int r = 0; r < num_regions; r++) {
     const MegaRegion &reg = regions[r];
     for (uint_t b = blockIdx.x; b < num_blocks; b += gridDim.x) {
       const uint_t i = b * blockDim.x + tid;
       const uint_t idx = blocked_gate_index(i, tid, (int)reg.nq, reg.qubits);
-      if (flags && r > 0) {
-        const uint_t tile = mega_tile_of(idx, regions[r - 1], log_threads);
-        const unsigned same = __match_any_sync(0xffffffffu, tile);
-        if ((unsigned)(__ffs(same) - 1) == (tid & 31))
-          mega_wait_flag(flags + (uint_t)(r - 1) * num_blocks + tile);
-        __syncwarp();
-      }
       thrust::complex<data_t> q = data[idx];
       q = blocked_gates_exchange<data_t>(q, idx, tid, (int)reg.num_gates,
                                          gates + reg.gate_off,
                                          coeffs + reg.coeff_off, buf);
       data[idx] = q;
-      if (flags && r + 1 < num_regions) {
-        __syncthreads();
-        if (tid == 0) {
-          __threadfence();
-          mega_set_flag(flags + (uint_t)r * num_blocks + b);
-        }
-      }
     }
-    if (!flags && r + 1 < num_regions)
-      cg::this_grid().sync();
+    if (r + 1 < num_regions)
+      grid.sync();
   }
 }
 #endif // AER_THRUST_CUDA
@@ -1498,10 +1446,8 @@ void DeviceChunkContainer<data_t>::close_mega_region(uint_t iBlock) {
 }
 
 template <typename data_t>
-void DeviceChunkContainer<data_t>::begin_megakernel(uint_t iChunk,
-                                                    bool dataflow) {
+void DeviceChunkContainer<data_t>::begin_megakernel(uint_t iChunk) {
   mega_active_ = false;
-  mega_dataflow_ = dataflow;
 #ifdef AER_THRUST_CUDA
   if (iChunk != 0 || this->num_chunks_ != 1 || this->chunk_bits_ < 5)
     return;
@@ -1629,35 +1575,8 @@ void DeviceChunkContainer<data_t>::launch_megakernel(uint_t iChunk) {
   }
 
   const uint_t state_bytes = size * sizeof(thrust::complex<data_t>);
-  size_t per_launch =
+  const size_t per_launch =
       std::max<uint_t>(1, (32ull << 30) / std::max<uint_t>(state_bytes, 1));
-
-  const uint_t num_tiles = size / nt;
-  bool use_flags = mega_dataflow_;
-  if (use_flags) {
-    constexpr size_t kMaxFlagBytes = 64ull << 20;
-    const size_t regions_fit = kMaxFlagBytes / (num_tiles * sizeof(unsigned));
-    if (regions_fit < 2) {
-      use_flags = false; // too many tiles: use grid synchronization
-    } else {
-      per_launch = std::min<size_t>(per_launch, regions_fit);
-      const size_t need = std::min<size_t>(per_launch, num_regions) *
-                          num_tiles * sizeof(unsigned);
-      if (need > mega_flags_cap_) {
-        if (mega_flags_)
-          cudaFree(mega_flags_);
-        mega_flags_ = nullptr;
-        mega_flags_cap_ = 0;
-        if (cudaMalloc((void **)&mega_flags_, need) != cudaSuccess) {
-          cudaGetLastError();
-          mega_flags_ = nullptr;
-          use_flags = false;
-        } else {
-          mega_flags_cap_ = need;
-        }
-      }
-    }
-  }
 
   thrust::complex<data_t> *data = chunk_pointer(iChunk);
   const MegaRegion *dev_regions = (const MegaRegion *)mega_dev_buf_;
@@ -1670,14 +1589,8 @@ void DeviceChunkContainer<data_t>::launch_megakernel(uint_t iChunk) {
     uint_t arg_size = size;
     int arg_num = (int)std::min<size_t>(per_launch, num_regions - first);
     const MegaRegion *arg_regions = dev_regions + first;
-    unsigned *arg_flags = use_flags ? mega_flags_ : nullptr;
-    if (use_flags) {
-      cudaMemsetAsync(mega_flags_, 0,
-                      (size_t)arg_num * num_tiles * sizeof(unsigned),
-                      stream(iChunk));
-    }
-    void *args[] = {&data,      &arg_size,   &arg_num,  &arg_regions,
-                    &dev_gates, &dev_coeffs, &arg_flags};
+    void *args[] = {&data,        &arg_size,  &arg_num,
+                    &arg_regions, &dev_gates, &dev_coeffs};
     cudaError_t err = cudaLaunchCooperativeKernel(
         reinterpret_cast<const void *>(&dev_apply_megakernel<data_t>),
         dim3(grid), dim3(nt), args, 0, stream(iChunk));

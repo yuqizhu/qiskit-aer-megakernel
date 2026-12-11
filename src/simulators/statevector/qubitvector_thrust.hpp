@@ -155,7 +155,7 @@ public:
   // blocking
   void enter_register_blocking(const reg_t &qubits);
   void leave_register_blocking(void);
-  void begin_megakernel(bool dataflow);
+  void begin_megakernel(void);
   void end_megakernel(void);
 
   // prepare buffer for MPI send/recv
@@ -1117,9 +1117,9 @@ void QubitVectorThrust<data_t>::leave_register_blocking(void) {
 }
 
 template <typename data_t>
-void QubitVectorThrust<data_t>::begin_megakernel(bool dataflow) {
+void QubitVectorThrust<data_t>::begin_megakernel(void) {
   if (chunk_.device() >= 0)
-    chunk_.begin_megakernel(dataflow);
+    chunk_.begin_megakernel();
 }
 
 template <typename data_t>
